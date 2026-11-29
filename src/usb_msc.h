@@ -36,6 +36,11 @@ screenshot_save_t usb_msc_save_screenshot(void);
 uint8_t usb_msc_storage_free_kb(uint32_t *free_kb, uint32_t *total_kb);
 boot_export_result_t usb_msc_export_bootloader(const char *version,
                                                boot_export_progress_fn_t progress);
+// Copies the stock firmware's configuration page (calibration tables included)
+// to the FAT volume on request, replacing an earlier copy. Same behaviour as
+// usb_msc_export_bootloader(): the host is detached while the FAT is rewritten.
+boot_export_result_t usb_msc_export_stock_config(const char *version,
+                                                 boot_export_progress_fn_t progress);
 void USB_LP_CAN1_RX0_IRQHandler(void);
 
 // USB CDC Virtual COM Port additions

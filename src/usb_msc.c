@@ -1397,6 +1397,7 @@ static uint8_t raw_fat_replace_backup(const raw_fat_volume_t *fat, uint32_t addr
 }
 
 static boot_export_result_t raw_fat_export_dir_sector(const raw_fat_volume_t *fat,
+                                                      const char *name, const char *info_name,
                                                       uint32_t lba, uint32_t slots[2],
                                                       uint8_t original[2], uint32_t *new_end,
                                                       uint8_t *count, uint8_t *end) {
@@ -1411,8 +1412,8 @@ static boot_export_result_t raw_fat_export_dir_sector(const raw_fat_volume_t *fa
             return BOOT_EXPORT_OK;
         }
         if (!*end && first != 0 && first != 0xE5u && entry[11] != 0x0Fu &&
-            (buf_equal(entry, (const uint8_t *)BOOTLOADER_FAT_NAME, 11) ||
-             buf_equal(entry, (const uint8_t *)BOOTLOADER_FAT_INFO_NAME, 11))) {
+            (buf_equal(entry, (const uint8_t *)name, 11) ||
+             buf_equal(entry, (const uint8_t *)info_name, 11))) {
             if (!raw_fat_replace_backup(fat, lba * (uint32_t)fat->bytes_per_sector + off, entry)) {
                 return BOOT_EXPORT_STORAGE_ERROR;
             }
@@ -1432,6 +1433,7 @@ static boot_export_result_t raw_fat_export_dir_sector(const raw_fat_volume_t *fa
 }
 
 static boot_export_result_t raw_fat_export_dir_slots(const raw_fat_volume_t *fat,
+                                                     const char *name, const char *info_name,
                                                      uint32_t slots[2], uint8_t original[2],
                                                      uint32_t *new_end) {
     uint8_t count = 0;
@@ -1446,8 +1448,9 @@ static boot_export_result_t raw_fat_export_dir_slots(const raw_fat_volume_t *fat
             fat->root_lba + sector;
         uint8_t sectors = fat->type == FAT_TYPE_32 ? fat->sectors_per_cluster : 1u;
         for (uint8_t i = 0; i < sectors; ++i) {
-            boot_export_result_t result = raw_fat_export_dir_sector(fat, lba + i, slots,
-                                                                   original, new_end, &count, &end);
+            boot_export_result_t result = raw_fat_export_dir_sector(fat, name, info_name, lba + i,
+                                                                   slots, original, new_end,
+                                                                   &count, &end);
             if (result != BOOT_EXPORT_OK) {
                 return result;
             }
@@ -1515,17 +1518,108 @@ static void raw_fat_export_rollback(const raw_fat_volume_t *fat, uint16_t count,
     (void)raw_fat_write_cluster_range(fat, 0, count, 1);
 }
 
-boot_export_result_t usb_msc_export_bootloader(const char *version,
-                                               boot_export_progress_fn_t progress) {
-    fw_update_status_t status;
-    raw_fat_volume_t fat;
+// Saves `source` and the text `info` describing it as two new root directory
+// entries. The data is written and read back first; the entries and the FAT
+// chains are published last, so a failure leaves nothing visible. An earlier
+// backup under the same names is replaced. The caller keeps the host off the
+// volume.
+static boot_export_result_t raw_fat_export_backup(const raw_fat_volume_t *fat,
+                                                  const char *name, const char *info_name,
+                                                  const uint8_t *source, uint32_t size,
+                                                  const char *info, uint16_t info_size,
+                                                  boot_export_progress_fn_t progress) {
     uint32_t slots[2];
     uint32_t new_end = 0;
     uint8_t original[2];
-    char info[192];
     uint16_t clusters;
+    boot_export_result_t result = raw_fat_export_dir_slots(fat, name, info_name, slots,
+                                                           original, &new_end);
+
+    if (result != BOOT_EXPORT_OK) {
+        return result;
+    }
+    clusters = (uint16_t)((size + fat->bytes_per_sector * fat->sectors_per_cluster - 1u) /
+                          (fat->bytes_per_sector * fat->sectors_per_cluster));
+    if (!raw_fat_find_free_clusters(fat, (uint16_t)(clusters + 1u))) {
+        return BOOT_EXPORT_NO_SPACE;
+    }
+    if (progress) {
+        progress(0);
+    }
+    // Write and verify the data first; publish directory entries only at the end.
+    result = raw_fat_export_data(fat, 0, source, size, progress);
+    if (result == BOOT_EXPORT_OK) {
+        result = raw_fat_export_data(fat, clusters, (const uint8_t *)info, info_size, 0);
+    }
+    if (result != BOOT_EXPORT_OK) {
+        return result;
+    }
+    const uint8_t zero = 0;
+    if ((new_end && !raw_storage_write_bytes(new_end, &zero, 1)) ||
+        !raw_fat_link_clusters(fat, clusters) ||
+        !raw_fat_write_cluster_range(fat, clusters, 1, 0) ||
+        !raw_fat_export_entry(slots[0], name, raw_screenshot_clusters[0], size) ||
+        !raw_fat_export_entry(slots[1], info_name, raw_screenshot_clusters[clusters], info_size)) {
+        raw_fat_export_rollback(fat, (uint16_t)(clusters + 1u), slots, original);
+        return BOOT_EXPORT_STORAGE_ERROR;
+    }
+    msc_unit_attention = 1;
+    if (progress) {
+        progress(100);
+    }
+    return BOOT_EXPORT_OK;
+}
+
+static void raw_fat_export_finish(uint8_t was_enabled) {
+    raw_write_loaded = 0;
+    raw_write_dirty = 0;
+    if (was_enabled) {
+        usb_msc_set_enabled(1);
+    }
+}
+
+// Detaches the host and mounts the FAT volume for an on-demand backup, leaving
+// USB as it was when something fails. Returns BOOT_EXPORT_OK with `*was_enabled`
+// set when the caller must hand the volume back with raw_fat_export_finish().
+static boot_export_result_t raw_fat_export_begin(raw_fat_volume_t *fat, uint8_t *was_enabled) {
+    fw_update_status_t status;
+
+    *was_enabled = usb_ready;
+    // Stop USB IRQ access before checking the shared FAT buffers and detaching.
+    if (*was_enabled) {
+        REG32(0xE000E180u) = 1u << 20;
+    }
+    fw_update_status(&status);
+    if (msc_state != MSC_IDLE || raw_write_failed || raw_update_scan_pending ||
+        raw_update_streaming || msc_update_candidate ||
+        (status.state != FW_UPDATE_STATE_IDLE && status.state != FW_UPDATE_STATE_ERROR)) {
+        if (*was_enabled) {
+            REG32(NVIC_ISER0) = 1u << 20;
+        }
+        return BOOT_EXPORT_BUSY;
+    }
+    if (*was_enabled) {
+        REG32(USB_BASE + 0x40u) |= 2u;
+        REG32(USB_BASE + 0x60u) |= 2u;
+        usb_msc_set_enabled(0);
+        delay_ms(100);
+    }
+    if (raw_write_flush()) {
+        raw_write_loaded = 0;
+        if (raw_fat_mount(fat)) {
+            return BOOT_EXPORT_OK;
+        }
+    }
+    raw_fat_export_finish(*was_enabled);
+    return BOOT_EXPORT_STORAGE_ERROR;
+}
+
+boot_export_result_t usb_msc_export_bootloader(const char *version,
+                                               boot_export_progress_fn_t progress) {
+    raw_fat_volume_t fat;
+    char info[192];
     uint16_t info_size;
-    uint8_t was_enabled = usb_ready;
+    uint8_t was_enabled;
     boot_export_result_t result;
 
     if (!bootloader_readable()) {
@@ -1535,80 +1629,44 @@ boot_export_result_t usb_msc_export_bootloader(const char *version,
     if (!bootloader_vectors_valid(source)) {
         return BOOT_EXPORT_INVALID;
     }
-
-    // Stop USB IRQ access before checking the shared FAT buffers and detaching.
-    if (was_enabled) {
-        REG32(0xE000E180u) = 1u << 20;
-    }
-    fw_update_status(&status);
-    if (msc_state != MSC_IDLE || raw_write_failed || raw_update_scan_pending ||
-        raw_update_streaming || msc_update_candidate ||
-        (status.state != FW_UPDATE_STATE_IDLE && status.state != FW_UPDATE_STATE_ERROR)) {
-        if (was_enabled) {
-            REG32(NVIC_ISER0) = 1u << 20;
-        }
-        return BOOT_EXPORT_BUSY;
-    }
-    if (was_enabled) {
-        REG32(USB_BASE + 0x40u) |= 2u;
-        REG32(USB_BASE + 0x60u) |= 2u;
-        usb_msc_set_enabled(0);
-        delay_ms(100);
-    }
-    result = BOOT_EXPORT_STORAGE_ERROR;
-    if (!raw_write_flush()) {
-        goto done;
-    }
-    raw_write_loaded = 0;
-    if (!raw_fat_mount(&fat)) {
-        goto done;
-    }
-    result = raw_fat_export_dir_slots(&fat, slots, original, &new_end);
+    result = raw_fat_export_begin(&fat, &was_enabled);
     if (result != BOOT_EXPORT_OK) {
-        goto done;
-    }
-    clusters = (uint16_t)((BOOTLOADER_SIZE + fat.bytes_per_sector * fat.sectors_per_cluster - 1u) /
-                          (fat.bytes_per_sector * fat.sectors_per_cluster));
-    if (!raw_fat_find_free_clusters(&fat, (uint16_t)(clusters + 1u))) {
-        result = BOOT_EXPORT_NO_SPACE;
-        goto done;
-    }
-    if (progress) {
-        progress(0);
+        return result;
     }
     info_size = bootloader_describe(info, sizeof(info), bootloader_crc32(source, BOOTLOADER_SIZE), version);
-    if (!info_size) {
-        result = BOOT_EXPORT_STORAGE_ERROR;
-        goto done;
+    result = BOOT_EXPORT_STORAGE_ERROR;
+    if (info_size) {
+        result = raw_fat_export_backup(&fat, BOOTLOADER_FAT_NAME, BOOTLOADER_FAT_INFO_NAME,
+                                       source, BOOTLOADER_SIZE, info, info_size, progress);
     }
-    // Write and verify the data first; publish directory entries only at the end.
-    result = raw_fat_export_data(&fat, 0, source, BOOTLOADER_SIZE, progress);
-    if (result == BOOT_EXPORT_OK) {
-        result = raw_fat_export_data(&fat, clusters, (const uint8_t *)info, info_size, 0);
-    }
+    raw_fat_export_finish(was_enabled);
+    return result;
+}
+
+boot_export_result_t usb_msc_export_stock_config(const char *version,
+                                                 boot_export_progress_fn_t progress) {
+    raw_fat_volume_t fat;
+    char info[384];
+    uint16_t info_size;
+    uint8_t was_enabled;
+    boot_export_result_t result;
+
+    // Same preconditions and the same replace-in-place behaviour as the
+    // bootloader export. The page is only read, never erased or written.
+    result = raw_fat_export_begin(&fat, &was_enabled);
     if (result != BOOT_EXPORT_OK) {
-        goto done;
+        return result;
     }
-    const uint8_t zero = 0;
-    if ((new_end && !raw_storage_write_bytes(new_end, &zero, 1)) ||
-        !raw_fat_link_clusters(&fat, clusters) ||
-        !raw_fat_write_cluster_range(&fat, clusters, 1, 0) ||
-        !raw_fat_export_entry(slots[0], BOOTLOADER_FAT_NAME, raw_screenshot_clusters[0], BOOTLOADER_SIZE) ||
-        !raw_fat_export_entry(slots[1], BOOTLOADER_FAT_INFO_NAME, raw_screenshot_clusters[clusters], info_size)) {
-        raw_fat_export_rollback(&fat, (uint16_t)(clusters + 1u), slots, original);
-        result = BOOT_EXPORT_STORAGE_ERROR;
-        goto done;
+    const uint8_t *source = stock_config_source();
+    info_size = stock_config_describe(info, sizeof(info),
+                                      bootloader_crc32(source, STOCK_CONFIG_SIZE), version,
+                                      stock_config_signatures(source));
+    result = BOOT_EXPORT_STORAGE_ERROR;
+    if (info_size) {
+        result = raw_fat_export_backup(&fat, STOCK_CONFIG_FAT_NAME, STOCK_CONFIG_FAT_INFO_NAME,
+                                       source, STOCK_CONFIG_SIZE, info, info_size, progress);
     }
-    msc_unit_attention = 1;
-    if (progress) {
-        progress(100);
-    }
-done:
-    raw_write_loaded = 0;
-    raw_write_dirty = 0;
-    if (was_enabled) {
-        usb_msc_set_enabled(1);
-    }
+    raw_fat_export_finish(was_enabled);
     return result;
 }
 

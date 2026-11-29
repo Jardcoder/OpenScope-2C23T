@@ -19,6 +19,8 @@ static uint32_t *test_reg(uint32_t addr) {
 
 static uint8_t disk[40u * 1024u * 1024u];
 static uint8_t source_data[BOOTLOADER_SIZE];
+static uint8_t config_data[STOCK_CONFIG_SIZE];
+static uint8_t config_signatures;
 static uint8_t readable;
 static uint8_t valid_vectors;
 static uint8_t update_busy;
@@ -49,7 +51,22 @@ uint8_t bootloader_readable(void) { return readable; }
 uint8_t bootloader_vectors_valid(const uint8_t *data) { assert(data == source_data); return valid_vectors; }
 const uint8_t *bootloader_source(void) { return source_data; }
 uint32_t bootloader_crc32(const uint8_t *data, uint32_t len) {
+    if (data == config_data) { assert(len == STOCK_CONFIG_SIZE); return 0x0BADF00Du; }
     assert(data == source_data && len == BOOTLOADER_SIZE); return 0x12345678u;
+}
+const uint8_t *stock_config_source(void) { return config_data; }
+uint8_t stock_config_signatures(const uint8_t *page) {
+    assert(page == config_data); return config_signatures;
+}
+// The text carries every argument, so the test can tell they were passed through.
+static void stock_config_info_text(char *out, uint8_t signatures) {
+    snprintf(out, 96, "stock config metadata\r\nCRC32: 0BADF00D\r\nsignatures: %u\r\n", signatures);
+}
+uint16_t stock_config_describe(char *out, uint16_t capacity, uint32_t crc, const char *version,
+                               uint8_t signatures) {
+    assert(capacity >= 64u && crc == 0x0BADF00Du && !strcmp(version, "v2026.10.1"));
+    stock_config_info_text(out, signatures);
+    return (uint16_t)strlen(out);
 }
 uint16_t bootloader_describe(char *out, uint16_t capacity, uint32_t crc, const char *version) {
     assert(capacity >= 64u && crc == 0x12345678u && !strcmp(version, "v2026.10.1"));
@@ -164,6 +181,8 @@ static raw_fat_volume_t setup(uint16_t sector_bytes, uint8_t type, uint8_t spc) 
     fw_update_clear();
     writes = fail_write = fail_read = 0;
     for (unsigned i = 0; i < sizeof(source_data); ++i) source_data[i] = (uint8_t)(i * 31u);
+    for (unsigned i = 0; i < sizeof(config_data); ++i) config_data[i] = (uint8_t)(i * 7u + (i >> 8));
+    config_signatures = 3;
     uint32_t clusters = type == FAT_TYPE_12 ? 600u : (type == FAT_TYPE_16 ? 4200u : 66000u);
     // FAT32 uses a small synthetic BPB but enough clusters to select the type.
     uint32_t fat_sectors = type == FAT_TYPE_32 ? 520u : 24u;
@@ -285,6 +304,144 @@ static void test_failures(void) {
         uint32_t value;
         assert(raw_fat_next_cluster(&fat, cluster, &value) && !value);
     }
+}
+
+static unsigned allocated_clusters(const raw_fat_volume_t *fat) {
+    unsigned allocated = 0;
+    for (uint32_t cluster = 2; cluster <= raw_fat_cluster_count(fat) + 1u; ++cluster) {
+        uint32_t value;
+        assert(raw_fat_next_cluster(fat, cluster, &value));
+        allocated += value != 0;
+    }
+    return allocated;
+}
+
+static void check_config_files(const raw_fat_volume_t *fat, const uint8_t *root, uint8_t signatures) {
+    char info[96];
+    stock_config_info_text(info, signatures);
+    assert(!memcmp(root, "KEEP    CSV", 11));
+    assert(!memcmp(root + 32, STOCK_CONFIG_FAT_NAME, 11));
+    assert(!memcmp(root + 64, STOCK_CONFIG_FAT_INFO_NAME, 11));
+    assert(root[96] == 0);
+    check_file(fat, root + 32, config_data, STOCK_CONFIG_SIZE);
+    check_file(fat, root + 64, (const uint8_t *)info, (uint32_t)strlen(info));
+}
+
+// The stock firmware's configuration page is copied to the volume on request,
+// the same way as the bootloader, and an earlier copy is replaced.
+static void test_stock_config(uint16_t sector_bytes, uint8_t type, uint8_t spc) {
+    raw_fat_volume_t fat = setup(sector_bytes, type, spc);
+    uint8_t *root = disk + fat.root_lba * sector_bytes;
+
+    usb_ready = usb_configured = 1;
+    last_progress = saw_completion = 0;
+    assert(usb_msc_export_stock_config("v2026.10.1", progress) == BOOT_EXPORT_OK);
+    assert(usb_ready && !usb_configured && saw_completion);
+    check_config_files(&fat, root, 3);
+    // The copy is not an update candidate, whatever its extension.
+    raw_fat_file_t update;
+    assert(!root_entry_name_has_f2c23t(root + 32) && !raw_fat_find_update_file(&fat, &update));
+    for (uint32_t off = 0; off < fat.sectors_per_fat * sector_bytes; ++off)
+        assert(disk[fat.fat_lba * sector_bytes + off] ==
+               disk[(fat.fat_lba + fat.sectors_per_fat) * sector_bytes + off]);
+    uint32_t cluster_bytes = (uint32_t)sector_bytes * spc;
+    assert(allocated_clusters(&fat) ==
+           (STOCK_CONFIG_SIZE + cluster_bytes - 1u) / cluster_bytes + 1u + (type == FAT_TYPE_32));
+
+    // A second request replaces both files with the page as it is now.
+    config_data[5] ^= 0x5Au;
+    config_signatures = 1;
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_OK);
+    check_config_files(&fat, root, 1);
+    assert(allocated_clusters(&fat) ==
+           (STOCK_CONFIG_SIZE + cluster_bytes - 1u) / cluster_bytes + 1u + (type == FAT_TYPE_32));
+
+    // It sits next to a bootloader export without disturbing it.
+    assert(usb_msc_export_bootloader("v2026.10.1", 0) == BOOT_EXPORT_OK);
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_OK);
+    uint8_t names = 0;
+    for (unsigned off = 0; off < 256; off += 32) {
+        names += !memcmp(root + off, BOOTLOADER_FAT_NAME, 11);
+        names += !memcmp(root + off, BOOTLOADER_FAT_INFO_NAME, 11);
+        names += !memcmp(root + off, STOCK_CONFIG_FAT_NAME, 11);
+        names += !memcmp(root + off, STOCK_CONFIG_FAT_INFO_NAME, 11);
+    }
+    assert(names == 4);
+    usb_ready = usb_configured = 0;
+}
+
+// Whatever the signatures say the page is saved, and they are only reported.
+static void test_stock_config_signatures(void) {
+    for (uint8_t signatures = 0; signatures < 4; ++signatures) {
+        raw_fat_volume_t fat = setup(4096, FAT_TYPE_12, 1);
+        config_signatures = signatures;
+        assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_OK);
+        check_config_files(&fat, disk + fat.root_lba * fat.bytes_per_sector, signatures);
+    }
+}
+
+// Every failure is reported and publishes nothing; USB comes back as it was.
+static void test_stock_config_failures(void) {
+    raw_fat_volume_t fat = setup(4096, FAT_TYPE_12, 1);
+    uint8_t *root = disk + fat.root_lba * fat.bytes_per_sector;
+
+    // The same busy conditions as the bootloader export, with USB up or down.
+    for (uint8_t up = 0; up < 2; ++up) {
+        usb_ready = up;
+        update_busy = 1;
+        assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_BUSY && !writes);
+        update_busy = 0; msc_state = MSC_SEND_CSW;
+        assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_BUSY && !writes);
+        msc_state = MSC_IDLE;
+        assert(usb_ready == up && root[32] == 0);
+    }
+    usb_ready = 0;
+
+    // The data write fails, then the info write; USB is re-enabled afterwards.
+    for (unsigned failing = 1; failing <= 2; ++failing) {
+        fat = setup(4096, FAT_TYPE_12, 1);
+        usb_ready = usb_configured = 1;
+        fail_write = failing;
+        assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_STORAGE_ERROR);
+        assert(usb_ready && root[32] == 0 && !allocated_clusters(&fat));
+    }
+
+    // The data does not read back as written.
+    fat = setup(4096, FAT_TYPE_12, 1);
+    corrupt_addr = raw_fat_cluster_lba(&fat, 2) * fat.bytes_per_sector;
+    corrupt_pending = 1;
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_VERIFY_ERROR);
+    assert(root[32] == 0 && !allocated_clusters(&fat));
+
+    // The FAT cannot be linked: the data is already written, so it must roll back.
+    fat = setup(4096, FAT_TYPE_12, 1);
+    fail_write = 3;
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_STORAGE_ERROR);
+    assert(root[32] == 0 && !allocated_clusters(&fat));
+
+    // The drive is full.
+    fat = setup(4096, FAT_TYPE_12, 1);
+    for (uint32_t cluster = 2; cluster <= raw_fat_cluster_count(&fat) + 1u; ++cluster)
+        assert(raw_fat_write_entry_copy(&fat, 0, cluster, 0x0FFFu));
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_NO_SPACE);
+    assert(root[32] == 0);
+
+    // No FAT at all: nothing is written, and USB is handed back.
+    fat = setup(4096, FAT_TYPE_12, 1);
+    usb_ready = usb_configured = 1;
+    disk[510] = 0;
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_STORAGE_ERROR);
+    assert(!writes && usb_ready);
+
+    // A failed request does not stop the next one.
+    fat = setup(4096, FAT_TYPE_12, 1);
+    fail_write = 1;
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_STORAGE_ERROR);
+    fail_write = 0;
+    assert(usb_msc_export_stock_config("v2026.10.1", 0) == BOOT_EXPORT_OK);
+    check_config_files(&fat, root, 3);
+    assert(usb_msc_export_bootloader("v2026.10.1", 0) == BOOT_EXPORT_OK);
+    usb_ready = usb_configured = 0;
 }
 
 static void test_screenshot(void) {
@@ -736,6 +893,12 @@ int main(void) {
     test_export(512, FAT_TYPE_16, 1);
     test_export(512, FAT_TYPE_32, 1);
     test_failures();
+    test_stock_config(4096, FAT_TYPE_12, 1);
+    test_stock_config(512, FAT_TYPE_12, 8);
+    test_stock_config(4096, FAT_TYPE_16, 1);
+    test_stock_config(512, FAT_TYPE_32, 8);
+    test_stock_config_signatures();
+    test_stock_config_failures();
     test_screenshot();
     test_screenshot_failure_reasons();
     test_storage_busy();

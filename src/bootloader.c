@@ -64,26 +64,68 @@ static void bootloader_hex(char out[9], uint32_t value) {
     out[8] = 0;
 }
 
-uint16_t bootloader_describe(char *out, uint16_t capacity, uint32_t crc, const char *version) {
+static uint16_t backup_describe(char *out, uint16_t capacity, const char *title,
+                                uint32_t start, uint32_t size, uint32_t crc,
+                                const char *version, const char *extra) {
     uint16_t pos = 0;
     char hex[9];
     if (!out || !capacity || !version) {
         return 0;
     }
-    if (!bootloader_append(out, capacity, &pos, "FNIRSI bootloader backup\r\nBuild target: " HW_TARGET_NAME "\r\nFirmware: ") ||
+    if (!bootloader_append(out, capacity, &pos, title) ||
+        !bootloader_append(out, capacity, &pos, "\r\nBuild target: " HW_TARGET_NAME "\r\nFirmware: ") ||
         !bootloader_append(out, capacity, &pos, version) ||
-        !bootloader_append(out, capacity, &pos, "\r\nStart: 0x08000000\r\nSize: 0x")) {
+        !bootloader_append(out, capacity, &pos, "\r\nStart: 0x")) {
         return 0;
     }
-    bootloader_hex(hex, BOOTLOADER_SIZE);
+    bootloader_hex(hex, start);
+    if (!bootloader_append(out, capacity, &pos, hex) ||
+        !bootloader_append(out, capacity, &pos, "\r\nSize: 0x")) {
+        return 0;
+    }
+    bootloader_hex(hex, size);
     if (!bootloader_append(out, capacity, &pos, hex) ||
         !bootloader_append(out, capacity, &pos, "\r\nCRC32: ")) {
         return 0;
     }
     bootloader_hex(hex, crc);
     if (!bootloader_append(out, capacity, &pos, hex) ||
-        !bootloader_append(out, capacity, &pos, "\r\n")) {
+        !bootloader_append(out, capacity, &pos, "\r\n") ||
+        (extra && !bootloader_append(out, capacity, &pos, extra))) {
         return 0;
     }
     return pos;
+}
+
+uint16_t bootloader_describe(char *out, uint16_t capacity, uint32_t crc, const char *version) {
+    return backup_describe(out, capacity, "FNIRSI bootloader backup", BOOTLOADER_BASE,
+                           BOOTLOADER_SIZE, crc, version, 0);
+}
+
+const uint8_t *stock_config_source(void) {
+    return (const uint8_t *)(uintptr_t)STOCK_CONFIG_BASE;
+}
+
+uint8_t stock_config_signatures(const uint8_t *page) {
+    return (uint8_t)((bootloader_word(page) == STOCK_CONFIG_SIGNATURE ? 1u : 0u) |
+                     (bootloader_word(page + STOCK_CONFIG_SIGNATURE_END) == STOCK_CONFIG_SIGNATURE ? 2u : 0u));
+}
+
+uint16_t stock_config_describe(char *out, uint16_t capacity, uint32_t crc, const char *version,
+                               uint8_t signatures) {
+    char extra[224];
+    uint16_t pos = 0;
+    // The page is only meaningful as stock configuration when both signatures
+    // are there; the file is written either way, so say which ones were seen.
+    // Its layout was only checked against HW4.0 stock firmware 2.1.0.
+    if (!bootloader_append(extra, sizeof(extra), &pos, "Signature 0x12345678 at +0x000: ") ||
+        !bootloader_append(extra, sizeof(extra), &pos, (signatures & 1u) ? "present\r\n" : "missing\r\n") ||
+        !bootloader_append(extra, sizeof(extra), &pos, "Signature 0x12345678 at +0x15C: ") ||
+        !bootloader_append(extra, sizeof(extra), &pos, (signatures & 2u) ? "present\r\n" : "missing\r\n") ||
+        !bootloader_append(extra, sizeof(extra), &pos,
+                           "Verified only on HW4.0 with stock firmware 2.1.0; on other revisions this is a raw copy of unverified meaning.\r\n")) {
+        return 0;
+    }
+    return backup_describe(out, capacity, "FNIRSI stock config backup", STOCK_CONFIG_BASE,
+                           STOCK_CONFIG_SIZE, crc, version, extra);
 }

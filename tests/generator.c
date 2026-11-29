@@ -14,6 +14,7 @@ static uint8_t output_buffer[FPGA_SAMPLE_COUNT];
 static uint8_t file_load_ok;
 static uint8_t available_files = 2;
 static unsigned boot_exports;
+static unsigned stock_exports;
 
 void fpga_init_once(void) {}
 uint8_t fpga_ready(void) { return 1; }
@@ -41,6 +42,13 @@ boot_export_result_t usb_msc_export_bootloader(const char *version,
                                                boot_export_progress_fn_t progress) {
     assert(!strcmp(version, FIRMWARE_VERSION_TEXT));
     ++boot_exports;
+    progress(100);
+    return BOOT_EXPORT_OK;
+}
+boot_export_result_t usb_msc_export_stock_config(const char *version,
+                                                 boot_export_progress_fn_t progress) {
+    assert(!strcmp(version, FIRMWARE_VERSION_TEXT));
+    ++stock_exports;
     progress(100);
     return BOOT_EXPORT_OK;
 }
@@ -517,8 +525,15 @@ static void test_settings_export(void) {
     assert(sizeof(settings_tile_labels) / sizeof(settings_tile_labels[0]) == SETTINGS_ROW_INFO);
     assert(sizeof(settings_tile_icons) / sizeof(settings_tile_icons[0]) == SETTINGS_ROW_INFO);
     assert(!strcmp(settings_tile_labels[SETTINGS_ROW_RESET], "Reset"));
+    // AUTO only picks what the tile exports; it never opens the dialog, and a
+    // held key does not flip the choice back and forth.
+    assert(!ui.boot_export_stock);
     ui_handle_menu_keys(KEY_AUTO);
-    assert(ui.boot_export_state == BOOT_EXPORT_UI_NONE && !boot_exports);
+    assert(ui.boot_export_state == BOOT_EXPORT_UI_NONE && ui.boot_export_stock && !boot_exports);
+    ui_handle_menu_keys(KEY_AUTO | KEY_REPEAT);
+    assert(ui.boot_export_stock);
+    ui_handle_menu_keys(KEY_AUTO);
+    assert(ui.boot_export_state == BOOT_EXPORT_UI_NONE && !ui.boot_export_stock);
     ui_handle_menu_keys(KEY_OK);
     assert(ui.boot_export_state == BOOT_EXPORT_UI_CONFIRM && !boot_exports);
     ui_handle_menu_keys(KEY_OK | KEY_REPEAT);
@@ -529,6 +544,21 @@ static void test_settings_export(void) {
     ui_handle_menu_keys(KEY_OK);
     assert(boot_exports == 1 && ui.boot_export_state == BOOT_EXPORT_UI_RESULT);
     assert(ui.boot_export_result == BOOT_EXPORT_OK && ui.boot_export_percent == 100);
+    assert(!stock_exports);
+    // Same flow for the stock configuration page once it is selected.
+    ui_handle_menu_keys(KEY_RIGHT); // dismisses the result
+    ui.settings_row = SETTINGS_BOOT_EXPORT_ROW;
+    ui_handle_menu_keys(KEY_AUTO);
+    assert(ui.boot_export_stock);
+    ui_handle_menu_keys(KEY_OK);
+    assert(ui.boot_export_state == BOOT_EXPORT_UI_CONFIRM && !stock_exports);
+    ui_handle_menu_keys(KEY_MENU);
+    assert(ui.boot_export_state == BOOT_EXPORT_UI_NONE && !stock_exports);
+    ui_handle_menu_keys(KEY_OK);
+    ui_handle_menu_keys(KEY_OK);
+    assert(stock_exports == 1 && boot_exports == 1 && ui.boot_export_state == BOOT_EXPORT_UI_RESULT);
+    assert(ui.boot_export_result == BOOT_EXPORT_OK);
+    ui.boot_export_stock = 0;
     ui_handle_menu_keys(KEY_RIGHT);
     assert(ui.settings_row == SETTINGS_ROW_RESET && ui.boot_export_state == BOOT_EXPORT_UI_NONE);
     for (uint8_t i = 0; i < SETTINGS_SELECTABLE_COUNT; ++i) {

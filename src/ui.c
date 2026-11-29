@@ -185,6 +185,7 @@ typedef struct {
     uint8_t boot_export_state;
     uint8_t boot_export_result;
     uint8_t boot_export_percent;
+    uint8_t boot_export_stock; // 0: bootloader, 1: stock configuration page
 } ui_state_t;
 
 typedef struct {
@@ -7349,7 +7350,7 @@ static const char *settings_value_text(uint8_t row, char out[12]) {
         return sleep_labels[sleep];
     }
     if (row == SETTINGS_BOOT_EXPORT_ROW) {
-        return "EXPORT";
+        return ui.boot_export_stock ? "CONFIG" : "BOOT";
     }
     if (row == SETTINGS_ROW_RESET) {
         // Seven characters, so it is drawn at the same size as the values
@@ -7572,26 +7573,28 @@ static void draw_boot_export_overlay(void) {
         "Invalid bootloader vectors", "Storage write error",
         "Not enough free space", "Backup verify error",
     };
+    const char *title = ui.boot_export_stock ? "Export stock config" : "Export bootloader";
     if (ui.overlay != UI_OVERLAY_SETTINGS || ui.boot_export_state == BOOT_EXPORT_UI_NONE) {
         return;
     }
     if (ui.boot_export_state == BOOT_EXPORT_UI_CONFIRM) {
-        ui_draw_modal(ICON_EXPORT_MD, D_SETTINGS, D_SETTINGS_TINT, "Export bootloader",
+        ui_draw_modal(ICON_EXPORT_MD, D_SETTINGS, D_SETTINGS_TINT, title,
                       "Eject the USB drive on the PC first.", "Replaces any existing backup.",
                       -1, "Export", "Cancel");
     } else if (ui.boot_export_state == BOOT_EXPORT_UI_SAVING) {
         char line[40];
         scope_format_u32(line, ui.boot_export_percent);
         ui_text_append(line, "% - reading and verifying", sizeof(line));
-        ui_draw_modal(ICON_EXPORT_MD, D_SETTINGS, D_SETTINGS_TINT, "Export bootloader",
+        ui_draw_modal(ICON_EXPORT_MD, D_SETTINGS, D_SETTINGS_TINT, title,
                       line, 0, ui.boot_export_percent, 0, 0);
     } else {
         uint8_t result = ui.boot_export_result;
         uint8_t error = result != BOOT_EXPORT_OK;
         ui_draw_modal(error ? ICON_ERROR_MD : ICON_OK_MD, error ? D_RED : D_GREEN, error ? D_RED_TINT : D_GREEN_TINT,
-                      "Export bootloader",
+                      title,
                       errors[result <= BOOT_EXPORT_VERIFY_ERROR ? result : BOOT_EXPORT_STORAGE_ERROR],
-                      error ? 0 : BOOTLOADER_FILE_NAME, -1, 0, 0);
+                      error ? 0 : (ui.boot_export_stock ? STOCK_CONFIG_FILE_NAME : BOOTLOADER_FILE_NAME),
+                      -1, 0, 0);
     }
 }
 
@@ -7609,7 +7612,7 @@ static void draw_settings_reset_overlay(void) {
 // ---------------------------------------------------------------------------
 
 static const char *const settings_tile_labels[] = {
-    "Beep", "Display", "Start", "Sleep", "Bootloader", "Reset",
+    "Beep", "Display", "Start", "Sleep", "Export", "Reset",
 };
 static const char *const settings_tile_icons[] = {
     ICON_BEEP_MD, ICON_DISPLAY_MD, ICON_START_MD, ICON_SLEEP_MD, ICON_EXPORT_MD, ICON_RESET_MD,
@@ -7631,7 +7634,7 @@ static void settings_display_value(uint8_t row, char out[16]) {
         }
     }
     if (row == SETTINGS_BOOT_EXPORT_ROW) {
-        ui_text_copy(out, "Export", 16);
+        ui_text_copy(out, ui.boot_export_stock ? "Config" : "Boot", 16);
         return;
     }
     if (row == SETTINGS_ROW_RESET) {
@@ -10217,7 +10220,9 @@ static void ui_handle_menu_keys(uint32_t events) {
             ui.boot_export_state = BOOT_EXPORT_UI_SAVING;
             ui.boot_export_percent = 0;
             ui_render();
-            ui.boot_export_result = usb_msc_export_bootloader(FIRMWARE_VERSION_TEXT, boot_export_progress);
+            ui.boot_export_result = ui.boot_export_stock ?
+                usb_msc_export_stock_config(FIRMWARE_VERSION_TEXT, boot_export_progress) :
+                usb_msc_export_bootloader(FIRMWARE_VERSION_TEXT, boot_export_progress);
             ui.boot_export_state = BOOT_EXPORT_UI_RESULT;
             ui.boot_export_overlay_ms = 6000;
         }
@@ -10274,8 +10279,11 @@ static void ui_handle_menu_keys(uint32_t events) {
     }
     if (events & (KEY_OK | KEY_AUTO)) {
         if (ui.settings_row == SETTINGS_BOOT_EXPORT_ROW) {
+            // AUTO picks what to export (the tile shows it), OK opens the confirmation.
             if (events & KEY_OK) {
                 ui.boot_export_state = BOOT_EXPORT_UI_CONFIRM;
+            } else if (!(events & KEY_REPEAT)) {
+                ui.boot_export_stock ^= 1u;
             }
         } else if (ui.settings_row == SETTINGS_ROW_RESET) {
             if (events & KEY_OK) {

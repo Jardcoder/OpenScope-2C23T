@@ -42,6 +42,7 @@ In addition to the stock multimeter, oscilloscope, and signal generator function
 - **In-app firmware update** by copying a matching `F2C23T*.bin` file to the exposed USB storage.
 - **Screenshot capture** to the device storage by long-pressing `SAVE` (saved as `IMG_NN.BMP`), with the USB `SHOT` command and remote button presses via `KEY:<NAME>`.
 - **Read-only bootloader export** from Settings, with hardware-specific backups and CRC32 metadata.
+- **Stock configuration export** from Settings: a raw copy of the previous firmware's configuration page, on request.
 - **Configurable settings** for brightness, beep volume, sleep behavior, and startup screen, plus hardware target, free storage, and a confirmed factory reset.
 - **Separate release binaries** for old and newer hardware revisions.
 
@@ -149,7 +150,7 @@ across both flash banks, and FAT backup export with mocked hardware and address/
 
 ## Bootloader Backup
 
-Open `Settings`, select `BOOTLOADER / EXPORT`, and press `PLAY/OK`. If USB is connected to a computer, safely eject the drive before confirming with `PLAY/OK` again; the cable can stay connected. `MENU` cancels the confirmation. The drive temporarily disconnects during export and reconnects afterwards. Ejecting avoids pending host filesystem writes; no computer or USB connection is required to create the backup.
+Open `Settings`, select the `EXPORT` tile (it shows `BOOT`; `AUTO` switches it between `BOOT` and `CONFIG`), and press `PLAY/OK`. If USB is connected to a computer, safely eject the drive before confirming with `PLAY/OK` again; the cable can stay connected. `MENU` cancels the confirmation. The drive temporarily disconnects during export and reconnects afterwards. Ejecting avoids pending host filesystem writes; no computer or USB connection is required to create the backup.
 
 The export creates two files in the drive's root directory:
 
@@ -159,6 +160,19 @@ The export creates two files in the drive's root directory:
 The `.bin` contains the internal flash from `0x08000000` up to, but not including, the application start address. The `.txt` records the build target, firmware version, address, size, and CRC32 checksum. Data is read back and verified before the files are published. Exporting again replaces the existing `.bin` and `.txt` backups under the same filenames.
 
 This function never erases or programs the MCU's internal flash and never changes protection settings. It refuses protected regions or invalid bootloader vectors. It exports the bootloader currently present on the device, not the immutable MCU ROM DFU loader, and does not restore or repair it. Verification checks the copy, not the correctness of the bootloader. Use a working donor with the same hardware revision for recovery; do not flash an older-hardware bootloader onto HW4.0 without checking compatibility.
+
+## Stock Configuration Copy
+
+The previous firmware keeps its persistent configuration in the 2 KiB flash page at `0x080FF000`: a 352-byte structure that includes the scope bias and gain calibration tables, guarded by the signature `0x12345678` at offsets `0x000` and `0x15C`. OpenScope never erases or writes that page. To keep the unit's own values readable, `Settings` can copy the page to the drive on request.
+
+Select the `EXPORT` tile, press `AUTO` until it shows `CONFIG`, and press `PLAY/OK`. The confirmation, progress and result screens work exactly as in the bootloader export above: eject the drive on the computer first, `MENU` cancels, the drive reconnects afterwards, and exporting again replaces the existing files. Nothing runs at start-up.
+
+It creates two files in the drive's root directory:
+
+- `stockcfg.bin`: 2 KiB, the raw contents of `0x080FF000`-`0x080FF7FF`.
+- `stockcfg.txt`: build target, firmware version, address, size, CRC32 and whether the `0x12345678` signature is present at offsets `0x000` and `0x15C`.
+
+The page is copied whether or not those signatures are present, and the data is read back and verified before the files are published. That the page holds the stock configuration and calibration tables was verified only on HW4.0 with stock firmware 2.1.0. On any other hardware revision or stock firmware version the file is a raw copy of that flash page whose meaning is unverified.
 
 ## Installation
 
@@ -193,7 +207,8 @@ needed. On HW4.0 the whole sequence takes roughly half a minute.
 
 Any name works as long as it begins with `F2C23T` and ends in `.bin`, so a
 release asset can be copied exactly as it was downloaded. A bootloader backup
-`boot_hw4.bin` or `boot_old.bin` sitting on the drive is ignored. The file has
+`boot_hw4.bin` or `boot_old.bin`, or the stock configuration copy `stockcfg.bin`,
+sitting on the drive is ignored. The file has
 to be at least 8 KiB and no larger than the application slot.
 
 Nothing is written to the application slot until the entire staged image has
